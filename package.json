@@ -1,0 +1,17 @@
+{
+  "name": "officehub-whatsapp-edition",
+  "version": "2.0.0",
+  "private": true,
+  "description": "OfficeHub WhatsApp-Style Communication Suite (Chat, Audio/Video Calls, Screen Share, Voice Notes, Docs & Links Vault)",
+  "scripts": {
+    "setup": "npm install && cd backend && npm install && cd ../frontend && npm install",
+    "dev": "concurrently -n BACKEND,FRONTEND -c cyan,green \"npm --prefix backend start\" \"npm --prefix frontend run dev\"",
+    "backend": "npm --prefix backend start",
+    "frontend": "npm --prefix frontend run dev",
+    "desktop:dev": "concurrently -n BACKEND,WEB,ELECTRON -c cyan,green,magenta \"npm --prefix backend start\" \"npm --prefix frontend run dev\" \"npm --prefix frontend run desktop:dev\"",
+    "desktop:build": "cd frontend && npm run build && npm run desktop:pack"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

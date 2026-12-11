@@ -1,0 +1,12 @@
+node_modules/
+backend/node_modules/
+backend/data/
+backend/uploads/
+backend/.env
+frontend/node_modules/
+frontend/dist/
+frontend/release/
+frontend/android/
+frontend/ios/
+frontend/.env
+.DS_Store

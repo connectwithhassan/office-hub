@@ -1,0 +1,40 @@
+version: '3.8'
+
+services:
+  officehub-backend:
+    build: ./backend
+    container_name: officehub-backend
+    ports:
+      - "4000:4000"
+    volumes:
+      - ./backend/data:/app/data
+      - ./backend/uploads:/app/uploads
+    environment:
+      - PORT=4000
+      - JWT_SECRET=change_this_to_a_long_random_secret_in_production
+      - APP_URL=https://chat.yourdomain.com
+      - ADMIN_EMAIL=admin@office.com
+      - ADMIN_PASSWORD=admin123
+      # Optional SMTP for Email Invites:
+      # - SMTP_HOST=smtp-relay.brevo.com
+      # - SMTP_PORT=587
+      # - SMTP_USER=your_smtp_user
+      # - SMTP_PASS=your_smtp_pass
+      # - SMTP_FROM=OfficeHub <noreply@yourdomain.com>
+      # Optional TURN Server (coturn) for strict 4G/Corporate Firewalls:
+      # - TURN_URL=turn:turn.yourdomain.com:3478
+      # - TURN_USER=officehub
+      # - TURN_PASS=strongturnpassword
+    restart: unless-stopped
+
+  officehub-frontend:
+    build:
+      context: ./frontend
+      args:
+        - VITE_API_URL=https://chat.yourdomain.com
+    container_name: officehub-frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - officehub-backend
+    restart: unless-stopped
