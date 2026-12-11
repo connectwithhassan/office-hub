@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const http = require('http');
+const https = require('https');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
@@ -14,6 +15,7 @@ const { Server } = require('socket.io');
 const PORT = Number(process.env.PORT || 4000);
 const JWT_SECRET = process.env.JWT_SECRET || 'officehub_whatsapp_edition_2026';
 const APP_URL = process.env.APP_URL || 'http://localhost:5173';
+const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
 
 const dataDir = path.join(__dirname, 'data');
 const uploadsDir = path.join(__dirname, 'uploads');
@@ -49,6 +51,32 @@ function dbRun(sql, params = []) {
   return { lastInsertRowid };
 }
 
+function verifyGoogleToken(idToken) {
+  return new Promise((resolve, reject) => {
+    const url = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
+    https
+      .get(url, (resp) => {
+        let body = '';
+        resp.on('data', (chunk) => (body += chunk));
+        resp.on('end', () => {
+          try {
+            const info = JSON.parse(body);
+            if (resp.statusCode !== 200 || !info.email) {
+              return reject(new Error(info.error_description || 'Invalid Google token'));
+            }
+            if (GOOGLE_CLIENT_ID && info.aud !== GOOGLE_CLIENT_ID) {
+              return reject(new Error('Google Client ID mismatch'));
+            }
+            resolve(info);
+          } catch {
+            reject(new Error('Failed to verify Google response'));
+          }
+        });
+      })
+      .on('error', reject);
+  });
+}
+
 async function bootstrap() {
   const SQL = await initSqlJs();
   db = fs.existsSync(dbFile) ? new SQL.Database(fs.readFileSync(dbFile)) : new SQL.Database();
@@ -68,6 +96,9 @@ async function bootstrap() {
       email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL,
       role TEXT DEFAULT 'member',
+      status TEXT DEFAULT 'approved',
+      auth_provider TEXT DEFAULT 'local',
+      avatar_url TEXT,
       department TEXT DEFAULT 'General',
       about TEXT DEFAULT 'Available on OfficeHub',
       last_seen TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
@@ -102,6 +133,18 @@ async function bootstrap() {
       created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
   `);
+
+  // Safe migration for existing SQLite databases
+  const userCols = dbAll('PRAGMA table_info(users)').map((c) => c.name);
+  if (!userCols.includes('status')) {
+    db.exec("ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'approved'");
+  }
+  if (!userCols.includes('auth_provider')) {
+    db.exec("ALTER TABLE users ADD COLUMN auth_provider TEXT DEFAULT 'local'");
+  }
+  if (!userCols.includes('avatar_url')) {
+    db.exec('ALTER TABLE users ADD COLUMN avatar_url TEXT');
+  }
   saveDatabase();
 
   // Seed Default HQ Workspace & Admin on First Boot
@@ -114,8 +157,8 @@ async function bootstrap() {
     const adminHash = bcrypt.hashSync(adminPass, 10);
 
     const admin = dbRun(
-      'INSERT INTO users (workspace_id, name, email, password_hash, role, department, about) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [wsId, 'Office Admin', adminEmail, adminHash, 'superadmin', 'Management', 'HQ Workspace Admin']
+      'INSERT INTO users (workspace_id, name, email, password_hash, role, status, department, about) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [wsId, 'Office Admin', adminEmail, adminHash, 'superadmin', 'approved', 'Management', 'HQ Workspace Admin']
     );
 
     const groups = [
@@ -172,29 +215,70 @@ function startServer() {
 
   const smtpTransporter = process.env.SMTP_HOST
     ? nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port: Number(process.env.SMTP_PORT || 587),
-        secure: Number(process.env.SMTP_PORT) === 465,
-        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
-      })
+      host: process.env.SMTP_HOST,
+      port: Number(process.env.SMTP_PORT || 587),
+      secure: Number(process.env.SMTP_PORT) === 465,
+      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+    })
     : null;
+
+  function signUserToken(user) {
+    return jwt.sign(
+      {
+        id: user.id,
+        workspace_id: user.workspace_id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        status: user.status || 'approved'
+      },
+      JWT_SECRET,
+      { expiresIn: '30d' }
+    );
+  }
+
+  function formatUserPayload(user) {
+    return {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      status: user.status || 'approved',
+      department: user.department,
+      about: user.about,
+      avatar_url: user.avatar_url || null,
+      workspace_id: user.workspace_id,
+      workspace_name: user.workspace_name
+    };
+  }
 
   function authMiddleware(req, res, next) {
     const header = req.headers.authorization;
     if (!header) return res.status(401).json({ error: 'Token missing' });
     try {
-      req.user = jwt.verify(header.replace('Bearer ', ''), JWT_SECRET);
+      const decoded = jwt.verify(header.replace('Bearer ', ''), JWT_SECRET);
+      const fresh = dbGet('SELECT id, workspace_id, name, email, role, status FROM users WHERE id = ?', [decoded.id]);
+      if (!fresh) return res.status(401).json({ error: 'Account not found' });
+      req.user = fresh;
       next();
     } catch {
       return res.status(401).json({ error: 'Session expired' });
     }
   }
 
+  function approvedOnlyMiddleware(req, res, next) {
+    if (req.user.status !== 'approved') {
+      return res.status(403).json({ error: 'Admin approval pending. Jab tak Admin approve nahi karta, communities locked hain.' });
+    }
+    next();
+  }
+
   function isAdminRole(role) {
     return role === 'admin' || role === 'superadmin';
   }
 
-  function canAccessChannel(channel, userId, workspaceId) {
+  function canAccessChannel(channel, userId, workspaceId, userStatus = 'approved') {
+    if (userStatus !== 'approved') return false;
     if (!channel || Number(channel.workspace_id) !== Number(workspaceId)) return false;
     if (!Number(channel.is_dm)) return true;
     return String(channel.dm_key || '')
@@ -221,8 +305,13 @@ function startServer() {
     };
   }
 
-  // ICE / STUN / TURN Config for WebRTC Calls over Internet
-  app.get('/api/rtc-config', authMiddleware, (_, res) => {
+  // Public Auth Config
+  app.get('/api/auth/config', (_, res) => {
+    res.json({ googleClientId: GOOGLE_CLIENT_ID });
+  });
+
+  // ICE / STUN / TURN Config for WebRTC Calls
+  app.get('/api/rtc-config', authMiddleware, approvedOnlyMiddleware, (_, res) => {
     const iceServers = [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
@@ -238,7 +327,7 @@ function startServer() {
     res.json({ iceServers });
   });
 
-  // Login
+  // Standard Email + Password Login
   app.post('/api/auth/login', (req, res) => {
     const { email, password } = req.body || {};
     const user = dbGet(
@@ -252,25 +341,135 @@ function startServer() {
       return res.status(401).json({ error: 'Galat email ya password' });
     }
 
-    const token = jwt.sign(
-      { id: user.id, workspace_id: user.workspace_id, name: user.name, email: user.email, role: user.role },
-      JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    if (user.status === 'rejected') {
+      return res.status(403).json({ error: 'Aapki join request Admin ne reject kar di hai.' });
+    }
 
-    res.json({
-      token,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        department: user.department,
-        about: user.about,
-        workspace_id: user.workspace_id,
-        workspace_name: user.workspace_name
+    const token = signUserToken(user);
+    res.json({ token, user: formatUserPayload(user) });
+  });
+
+  // Step 1: Google Sign-In Verification
+  app.post('/api/auth/google', async (req, res) => {
+    try {
+      const { credential } = req.body || {};
+      if (!credential) return res.status(400).json({ error: 'Google credential missing' });
+
+      const gInfo = await verifyGoogleToken(credential);
+      const cleanEmail = String(gInfo.email).trim().toLowerCase();
+
+      const existing = dbGet(
+        `SELECT u.*, w.name AS workspace_name
+         FROM users u JOIN workspaces w ON w.id = u.workspace_id
+         WHERE LOWER(u.email) = ?`,
+        [cleanEmail]
+      );
+
+      if (existing) {
+        if (existing.status === 'rejected') {
+          return res.status(403).json({ error: 'Aapki request Admin ne reject kar di hai.' });
+        }
+        const token = signUserToken(existing);
+        return res.json({
+          needsSetup: false,
+          token,
+          user: formatUserPayload(existing)
+        });
       }
-    });
+
+      const setupToken = jwt.sign(
+        {
+          purpose: 'google_signup',
+          email: cleanEmail,
+          suggestedName: gInfo.name || cleanEmail.split('@')[0],
+          avatar_url: gInfo.picture || null
+        },
+        JWT_SECRET,
+        { expiresIn: '15m' }
+      );
+
+      return res.json({
+        needsSetup: true,
+        setupToken,
+        email: cleanEmail,
+        suggestedName: gInfo.name || '',
+        avatar_url: gInfo.picture || null
+      });
+    } catch (err) {
+      return res.status(401).json({ error: err.message || 'Google verification failed' });
+    }
+  });
+
+  // Step 2: Complete First-Time Google Signup
+  app.post('/api/auth/google/complete', (req, res) => {
+    try {
+      const { setupToken, name, department } = req.body || {};
+      if (!setupToken) return res.status(400).json({ error: 'Setup session missing' });
+
+      const decoded = jwt.verify(setupToken, JWT_SECRET);
+      if (decoded.purpose !== 'google_signup' || !decoded.email) {
+        return res.status(400).json({ error: 'Invalid signup session' });
+      }
+
+      const cleanName = String(name || '').trim();
+      if (cleanName.length < 2) {
+        return res.status(400).json({ error: 'Apna poora naam likhein (kam az kam 2 characters)' });
+      }
+
+      const cleanEmail = String(decoded.email).toLowerCase();
+      if (dbGet('SELECT id FROM users WHERE LOWER(email) = ?', [cleanEmail])) {
+        return res.status(400).json({ error: 'Account pehle se bana hua hai, dubara Sign in karein.' });
+      }
+
+      const defaultWs = dbGet('SELECT * FROM workspaces ORDER BY id ASC LIMIT 1');
+      if (!defaultWs) return res.status(500).json({ error: 'No workspace configured' });
+
+      const randomHash = bcrypt.hashSync(`google_${Date.now()}_${Math.random()}`, 10);
+      const created = dbRun(
+        `INSERT INTO users (workspace_id, name, email, password_hash, role, status, auth_provider, avatar_url, department)
+         VALUES (?, ?, ?, ?, 'member', 'pending', 'google', ?, ?)`,
+        [
+          defaultWs.id,
+          cleanName,
+          cleanEmail,
+          randomHash,
+          decoded.avatar_url || null,
+          String(department || 'General').trim() || 'General'
+        ]
+      );
+
+      const newUser = dbGet(
+        `SELECT u.*, w.name AS workspace_name
+         FROM users u JOIN workspaces w ON w.id = u.workspace_id
+         WHERE u.id = ?`,
+        [created.lastInsertRowid]
+      );
+
+      io.to(`workspace_${defaultWs.id}`).emit('pending_users_updated', {
+        id: newUser.id,
+        name: newUser.name,
+        email: newUser.email,
+        department: newUser.department
+      });
+
+      const token = signUserToken(newUser);
+      res.json({ token, user: formatUserPayload(newUser) });
+    } catch {
+      return res.status(401).json({ error: 'Signup session expire ho gaya hai, dubara Google se sign in karein.' });
+    }
+  });
+
+  // Check Current User Status & Role
+  app.get('/api/auth/me', authMiddleware, (req, res) => {
+    const user = dbGet(
+      `SELECT u.*, w.name AS workspace_name
+       FROM users u JOIN workspaces w ON w.id = u.workspace_id
+       WHERE u.id = ?`,
+      [req.user.id]
+    );
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    const token = signUserToken(user);
+    res.json({ token, user: formatUserPayload(user) });
   });
 
   app.post('/api/auth/change-password', authMiddleware, (req, res) => {
@@ -286,17 +485,82 @@ function startServer() {
     res.json({ message: 'Password update ho gaya!' });
   });
 
-  // Staff Directory
-  app.get('/api/users', authMiddleware, (req, res) => {
+  // Approved Staff Directory
+  app.get('/api/users', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const users = dbAll(
-      'SELECT id, name, email, role, department, about, last_seen FROM users WHERE workspace_id = ? ORDER BY name ASC',
+      "SELECT id, name, email, role, department, about, avatar_url, last_seen FROM users WHERE workspace_id = ? AND status = 'approved' ORDER BY name ASC",
       [req.user.workspace_id]
     );
     res.json(users);
   });
 
+  // Admin: Change User Role (member <-> admin) & Department
+  app.patch('/api/admin/users/:id/role', authMiddleware, approvedOnlyMiddleware, (req, res) => {
+    if (!isAdminRole(req.user.role)) return res.status(403).json({ error: 'Sirf Admin role change kar sakta hai' });
+
+    const targetId = Number(req.params.id);
+    const { role, department } = req.body || {};
+    const allowedRoles = ['member', 'admin'];
+    if (!allowedRoles.includes(role)) {
+      return res.status(400).json({ error: 'Valid role select karein (member ya admin)' });
+    }
+
+    const target = dbGet('SELECT * FROM users WHERE id = ? AND workspace_id = ?', [targetId, req.user.workspace_id]);
+    if (!target) return res.status(404).json({ error: 'User nahi mila' });
+
+    if (target.role === 'superadmin') {
+      return res.status(403).json({ error: 'Superadmin ka role change nahi kiya ja sakta' });
+    }
+
+    if (Number(target.id) === Number(req.user.id)) {
+      return res.status(400).json({ error: 'Aap apna khud ka role change nahi kar sakte' });
+    }
+
+    const nextDept = department !== undefined && String(department).trim() ? String(department).trim() : target.department;
+    dbRun('UPDATE users SET role = ?, department = ? WHERE id = ?', [role, nextDept, targetId]);
+
+    io.to(`user_${targetId}`).emit('role_changed', { role, department: nextDept });
+    io.to(`workspace_${req.user.workspace_id}`).emit('staff_updated', { id: targetId, role, department: nextDept });
+
+    res.json({ id: targetId, role, department: nextDept });
+  });
+
+  // Admin: List Pending Google Signups
+  app.get('/api/admin/pending-users', authMiddleware, approvedOnlyMiddleware, (req, res) => {
+    if (!isAdminRole(req.user.role)) return res.status(403).json({ error: 'Admin only' });
+    const pending = dbAll(
+      "SELECT id, name, email, department, avatar_url, created_at FROM users WHERE workspace_id = ? AND status = 'pending' ORDER BY id DESC",
+      [req.user.workspace_id]
+    );
+    res.json(pending);
+  });
+
+  // Admin: Approve or Reject Pending User (with optional role choice)
+  app.post('/api/admin/pending-users/:id/decision', authMiddleware, approvedOnlyMiddleware, (req, res) => {
+    if (!isAdminRole(req.user.role)) return res.status(403).json({ error: 'Admin only' });
+    const targetId = Number(req.params.id);
+    const { action, department, role } = req.body || {};
+
+    const target = dbGet('SELECT * FROM users WHERE id = ? AND workspace_id = ?', [targetId, req.user.workspace_id]);
+    if (!target) return res.status(404).json({ error: 'User request nahi mili' });
+
+    const nextStatus = action === 'approve' ? 'approved' : 'rejected';
+    const nextDept = department ? String(department).trim() : target.department;
+    const nextRole = role === 'admin' ? 'admin' : 'member';
+
+    dbRun('UPDATE users SET status = ?, department = ?, role = ? WHERE id = ?', [nextStatus, nextDept, nextRole, targetId]);
+
+    io.to(`user_${targetId}`).emit('account_status_changed', { status: nextStatus, role: nextRole });
+    io.to(`workspace_${req.user.workspace_id}`).emit('pending_users_updated', { id: targetId, status: nextStatus });
+    if (nextStatus === 'approved') {
+      io.to(`workspace_${req.user.workspace_id}`).emit('staff_updated', { id: targetId });
+    }
+
+    res.json({ id: targetId, status: nextStatus, role: nextRole });
+  });
+
   // Admin: Create Staff Account by Email
-  app.post('/api/admin/users', authMiddleware, async (req, res) => {
+  app.post('/api/admin/users', authMiddleware, approvedOnlyMiddleware, async (req, res) => {
     if (!isAdminRole(req.user.role)) return res.status(403).json({ error: 'Sirf Admin user bana sakta hai' });
 
     const { name, email, tempPassword, role, department } = req.body || {};
@@ -313,7 +577,7 @@ function startServer() {
 
     const hash = bcrypt.hashSync(cleanPass, 10);
     const created = dbRun(
-      'INSERT INTO users (workspace_id, name, email, password_hash, role, department) VALUES (?, ?, ?, ?, ?, ?)',
+      "INSERT INTO users (workspace_id, name, email, password_hash, role, status, department) VALUES (?, ?, ?, ?, ?, 'approved', ?)",
       [req.user.workspace_id, cleanName, cleanEmail, hash, role === 'admin' ? 'admin' : 'member', department || 'General']
     );
 
@@ -349,19 +613,19 @@ function startServer() {
   });
 
   // SaaS Multi-Company Workspaces (Superadmin)
-  app.get('/api/superadmin/workspaces', authMiddleware, (req, res) => {
+  app.get('/api/superadmin/workspaces', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     if (req.user.role !== 'superadmin') return res.status(403).json({ error: 'Superadmin only' });
     res.json(
       dbAll(`
         SELECT w.*,
-          (SELECT COUNT(*) FROM users u WHERE u.workspace_id = w.id) AS user_count,
+          (SELECT COUNT(*) FROM users u WHERE u.workspace_id = w.id AND u.status = 'approved') AS user_count,
           (SELECT COUNT(*) FROM messages m WHERE m.workspace_id = w.id) AS message_count
         FROM workspaces w ORDER BY w.id DESC
       `)
     );
   });
 
-  app.post('/api/superadmin/workspaces', authMiddleware, (req, res) => {
+  app.post('/api/superadmin/workspaces', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     if (req.user.role !== 'superadmin') return res.status(403).json({ error: 'Superadmin only' });
     const { companyName, adminName, adminEmail, adminPassword } = req.body || {};
     if (!companyName || !adminName || !adminEmail || !adminPassword) {
@@ -377,8 +641,8 @@ function startServer() {
     const wsId = ws.lastInsertRowid;
 
     dbRun(
-      'INSERT INTO users (workspace_id, name, email, password_hash, role, department) VALUES (?, ?, ?, ?, ?, ?)',
-      [wsId, String(adminName).trim(), cleanEmail, bcrypt.hashSync(String(adminPassword), 10), 'admin', 'Management']
+      "INSERT INTO users (workspace_id, name, email, password_hash, role, status, department) VALUES (?, ?, ?, ?, 'admin', 'approved', 'Management')",
+      [wsId, String(adminName).trim(), cleanEmail, bcrypt.hashSync(String(adminPassword), 10)]
     );
 
     ['General Office Group', 'Announcements', 'Documents & Links Hub'].forEach((chName) => {
@@ -392,21 +656,21 @@ function startServer() {
     res.json({ companyName, adminEmail: cleanEmail, adminPassword });
   });
 
-  // Chats List (Groups + Direct Chats with Last Message Preview)
-  app.get('/api/channels', authMiddleware, (req, res) => {
+  // Chats List
+  app.get('/api/channels', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const allChannels = dbAll('SELECT * FROM channels WHERE workspace_id = ? ORDER BY id ASC', [
       req.user.workspace_id
     ]);
 
     const usersMap = {};
-    dbAll('SELECT id, name, email, department, about, last_seen FROM users WHERE workspace_id = ?', [
+    dbAll("SELECT id, name, email, role, department, about, last_seen FROM users WHERE workspace_id = ? AND status = 'approved'", [
       req.user.workspace_id
     ]).forEach((u) => {
       usersMap[u.id] = u;
     });
 
     const enriched = allChannels
-      .filter((ch) => canAccessChannel(ch, req.user.id, req.user.workspace_id))
+      .filter((ch) => canAccessChannel(ch, req.user.id, req.user.workspace_id, req.user.status))
       .map((ch) => {
         const lastMsg = dbGet(
           `SELECT m.content, m.file_name, m.msg_type, m.created_at, u.name AS sender_name
@@ -424,6 +688,7 @@ function startServer() {
             ...base,
             display_name: other?.name || 'Direct Chat',
             other_user_id: otherId,
+            other_user_role: other?.role || 'member',
             other_user_dept: other?.department || '',
             other_user_about: other?.about || '',
             other_last_seen: other?.last_seen || null
@@ -441,7 +706,7 @@ function startServer() {
     res.json(enriched);
   });
 
-  app.post('/api/channels', authMiddleware, (req, res) => {
+  app.post('/api/channels', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const name = String(req.body?.name || '').trim();
     const description = String(req.body?.description || '').trim();
     if (!name) return res.status(400).json({ error: 'Group ka naam likhein' });
@@ -456,12 +721,12 @@ function startServer() {
     res.json(ch);
   });
 
-  app.post('/api/channels/dm', authMiddleware, (req, res) => {
+  app.post('/api/channels/dm', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const targetId = Number(req.body?.targetUserId);
-    const targetUser = dbGet('SELECT id, name, department, about, last_seen FROM users WHERE id = ? AND workspace_id = ?', [
-      targetId,
-      req.user.workspace_id
-    ]);
+    const targetUser = dbGet(
+      "SELECT id, name, role, department, about, last_seen FROM users WHERE id = ? AND workspace_id = ? AND status = 'approved'",
+      [targetId, req.user.workspace_id]
+    );
     if (!targetUser) return res.status(404).json({ error: 'User nahi mila' });
 
     const dmKey = [Number(req.user.id), targetId].sort((a, b) => a - b).join('_');
@@ -483,6 +748,7 @@ function startServer() {
       ...ch,
       display_name: targetUser.name,
       other_user_id: targetId,
+      other_user_role: targetUser.role,
       other_user_dept: targetUser.department,
       other_user_about: targetUser.about,
       other_last_seen: targetUser.last_seen
@@ -490,13 +756,12 @@ function startServer() {
   });
 
   // Messages + Read Receipts
-  app.get('/api/channels/:id/messages', authMiddleware, (req, res) => {
+  app.get('/api/channels/:id/messages', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const channel = dbGet('SELECT * FROM channels WHERE id = ?', [Number(req.params.id)]);
-    if (!canAccessChannel(channel, req.user.id, req.user.workspace_id)) {
+    if (!canAccessChannel(channel, req.user.id, req.user.workspace_id, req.user.status)) {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    // Mark incoming messages as read (Blue Ticks)
     dbRun(
       "UPDATE messages SET status = 'read' WHERE channel_id = ? AND sender_id != ? AND status != 'read'",
       [channel.id, req.user.id]
@@ -515,9 +780,9 @@ function startServer() {
     res.json(rows.map(hydrateMessage));
   });
 
-  app.post('/api/channels/:id/read', authMiddleware, (req, res) => {
+  app.post('/api/channels/:id/read', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const channel = dbGet('SELECT * FROM channels WHERE id = ?', [Number(req.params.id)]);
-    if (!canAccessChannel(channel, req.user.id, req.user.workspace_id)) return res.status(403).end();
+    if (!canAccessChannel(channel, req.user.id, req.user.workspace_id, req.user.status)) return res.status(403).end();
     dbRun(
       "UPDATE messages SET status = 'read' WHERE channel_id = ? AND sender_id != ? AND status != 'read'",
       [channel.id, req.user.id]
@@ -529,7 +794,7 @@ function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/messages/:id/pin', authMiddleware, (req, res) => {
+  app.post('/api/messages/:id/pin', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const msg = dbGet('SELECT * FROM messages WHERE id = ? AND workspace_id = ?', [
       Number(req.params.id),
       req.user.workspace_id
@@ -545,7 +810,7 @@ function startServer() {
     res.json({ id: msg.id, is_pinned: nextPin });
   });
 
-  app.delete('/api/messages/:id', authMiddleware, (req, res) => {
+  app.delete('/api/messages/:id', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const msg = dbGet('SELECT * FROM messages WHERE id = ? AND workspace_id = ?', [
       Number(req.params.id),
       req.user.workspace_id
@@ -559,10 +824,10 @@ function startServer() {
     res.json({ deleted: true });
   });
 
-  // Smart Vault (Media, Docs, Links, Pinned)
-  app.get('/api/channels/:id/vault', authMiddleware, (req, res) => {
+  // Smart Vault
+  app.get('/api/channels/:id/vault', authMiddleware, approvedOnlyMiddleware, (req, res) => {
     const channel = dbGet('SELECT * FROM channels WHERE id = ?', [Number(req.params.id)]);
-    if (!canAccessChannel(channel, req.user.id, req.user.workspace_id)) return res.status(403).end();
+    if (!canAccessChannel(channel, req.user.id, req.user.workspace_id, req.user.status)) return res.status(403).end();
 
     const rows = dbAll(
       `SELECT m.*, u.name AS sender_name FROM messages m JOIN users u ON u.id = m.sender_id
@@ -589,7 +854,7 @@ function startServer() {
         let domain = 'link';
         try {
           domain = new URL(url).hostname;
-        } catch {}
+        } catch { }
         links.push({ id: `${r.id}_${url}`, url, domain, sender_name: r.sender_name, created_at: r.created_at });
       });
     });
@@ -599,7 +864,7 @@ function startServer() {
   });
 
   // Upload Document, Image, Video, or Voice Note
-  app.post('/api/upload', authMiddleware, upload.single('file'), (req, res) => {
+  app.post('/api/upload', authMiddleware, approvedOnlyMiddleware, upload.single('file'), (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file selected' });
     res.json({
       file_url: `/uploads/${req.file.filename}`,
@@ -609,8 +874,8 @@ function startServer() {
     });
   });
 
-  // ================= SOCKET.IO: WHATSAPP MESSAGING + WEBRTC CALL SIGNALING =================
-  const onlineSockets = new Map(); // socket.id -> { userId, workspaceId }
+  // ================= SOCKET.IO =================
+  const onlineSockets = new Map();
 
   function isUserOnline(userId) {
     for (const s of onlineSockets.values()) {
@@ -629,7 +894,10 @@ function startServer() {
 
   io.use((socket, next) => {
     try {
-      socket.user = jwt.verify(socket.handshake.auth?.token, JWT_SECRET);
+      const decoded = jwt.verify(socket.handshake.auth?.token, JWT_SECRET);
+      const fresh = dbGet('SELECT id, workspace_id, name, role, status FROM users WHERE id = ?', [decoded.id]);
+      if (!fresh) return next(new Error('Unauthorized'));
+      socket.user = fresh;
       next();
     } catch {
       next(new Error('Unauthorized'));
@@ -638,15 +906,20 @@ function startServer() {
 
   io.on('connection', (socket) => {
     const { id: userId, workspace_id: workspaceId, name: userName } = socket.user;
-    socket.join(`workspace_${workspaceId}`);
     socket.join(`user_${userId}`);
-    onlineSockets.set(socket.id, { userId, workspaceId });
-    broadcastOnline(workspaceId);
 
-    // Send Message (Text, File, Image, Voice Note, or Call Log)
+    const freshStatus = () => dbGet('SELECT status FROM users WHERE id = ?', [userId])?.status || 'pending';
+
+    if (freshStatus() === 'approved') {
+      socket.join(`workspace_${workspaceId}`);
+      onlineSockets.set(socket.id, { userId, workspaceId });
+      broadcastOnline(workspaceId);
+    }
+
     socket.on('send_message', (payload = {}) => {
+      if (freshStatus() !== 'approved') return;
       const channel = dbGet('SELECT * FROM channels WHERE id = ?', [Number(payload.channel_id)]);
-      if (!canAccessChannel(channel, userId, workspaceId)) return;
+      if (!canAccessChannel(channel, userId, workspaceId, 'approved')) return;
 
       const text = String(payload.content || '').trim();
       if (!text && !payload.file_url) return;
@@ -699,10 +972,10 @@ function startServer() {
       }
     });
 
-    // Typing & Recording Voice Indicators
     socket.on('activity', ({ channel_id, type } = {}) => {
+      if (freshStatus() !== 'approved') return;
       const channel = dbGet('SELECT * FROM channels WHERE id = ?', [Number(channel_id)]);
-      if (!canAccessChannel(channel, userId, workspaceId)) return;
+      if (!canAccessChannel(channel, userId, workspaceId, 'approved')) return;
       const evt = { channel_id: channel.id, user_id: userId, user_name: userName, type: type || 'typing' };
       if (Number(channel.is_dm)) {
         String(channel.dm_key)
@@ -715,9 +988,9 @@ function startServer() {
       }
     });
 
-    // --- WHATSAPP AUDIO / VIDEO CALL & SCREEN SHARE SIGNALING ---
     socket.on('call:offer', ({ toUserId, callType, offer, channelId } = {}) => {
-      const target = dbGet('SELECT id, workspace_id FROM users WHERE id = ?', [Number(toUserId)]);
+      if (freshStatus() !== 'approved') return;
+      const target = dbGet("SELECT id, workspace_id FROM users WHERE id = ? AND status = 'approved'", [Number(toUserId)]);
       if (!target || Number(target.workspace_id) !== Number(workspaceId)) return;
 
       if (!isUserOnline(toUserId)) {
@@ -728,43 +1001,34 @@ function startServer() {
       io.to(`user_${toUserId}`).emit('call:incoming', {
         fromUserId: userId,
         fromName: userName,
-        callType: callType || 'audio', // 'audio' | 'video'
+        callType: callType || 'audio',
         offer,
         channelId
       });
     });
 
     socket.on('call:answer', ({ toUserId, answer } = {}) => {
-      io.to(`user_${toUserId}`).emit('call:answered', {
-        fromUserId: userId,
-        answer
-      });
+      io.to(`user_${toUserId}`).emit('call:answered', { fromUserId: userId, answer });
     });
 
     socket.on('call:ice-candidate', ({ toUserId, candidate } = {}) => {
-      io.to(`user_${toUserId}`).emit('call:ice-candidate', {
-        fromUserId: userId,
-        candidate
-      });
+      io.to(`user_${toUserId}`).emit('call:ice-candidate', { fromUserId: userId, candidate });
     });
 
     socket.on('call:reject', ({ toUserId, reason } = {}) => {
-      io.to(`user_${toUserId}`).emit('call:rejected', {
-        fromUserId: userId,
-        reason: reason || 'Call declined'
-      });
+      io.to(`user_${toUserId}`).emit('call:rejected', { fromUserId: userId, reason: reason || 'Call declined' });
     });
 
     socket.on('call:end', ({ toUserId } = {}) => {
-      io.to(`user_${toUserId}`).emit('call:ended', {
-        fromUserId: userId
-      });
+      io.to(`user_${toUserId}`).emit('call:ended', { fromUserId: userId });
     });
 
     socket.on('disconnect', () => {
-      onlineSockets.delete(socket.id);
-      dbRun("UPDATE users SET last_seen = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?", [userId]);
-      broadcastOnline(workspaceId);
+      if (onlineSockets.has(socket.id)) {
+        onlineSockets.delete(socket.id);
+        dbRun("UPDATE users SET last_seen = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?", [userId]);
+        broadcastOnline(workspaceId);
+      }
     });
   });
 

@@ -4,12 +4,8 @@ import { io } from 'socket.io-client';
 function getInitialApiUrl() {
   if (import.meta.env.VITE_API_URL) return import.meta.env.VITE_API_URL;
   const saved = localStorage.getItem('oh_server_url');
-  if (saved) return saved;
+  if (saved && !saved.includes(':4000')) return saved;
   if (typeof window !== 'undefined' && window.location.protocol.startsWith('http') && window.location.hostname) {
-    // If deployed behind same domain Nginx proxy on port 80/443, use origin; if local Vite 5173, use 4000
-    if (window.location.port === '5173') {
-      return `${window.location.protocol}//${window.location.hostname}:4000`;
-    }
     return window.location.origin;
   }
   return 'http://localhost:4000';
@@ -28,11 +24,16 @@ export default function App() {
     }
   });
 
-  // Login State
+  // Login & Google Sign-In State
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
+  const [googleClientId, setGoogleClientId] = useState(() => import.meta.env.VITE_GOOGLE_CLIENT_ID || '');
+  const [googleSetup, setGoogleSetup] = useState(null);
+  const [setupName, setSetupName] = useState('');
+  const [setupDept, setSetupDept] = useState('General');
+  const googleBtnRef = useRef(null);
 
   // Sidebar & Chats
   const [sideTab, setSideTab] = useState('chats'); // 'chats' | 'contacts'
@@ -42,6 +43,12 @@ export default function App() {
   const [onlineIds, setOnlineIds] = useState([]);
   const [activeChannel, setActiveChannel] = useState(null);
   const [unreadMap, setUnreadMap] = useState({});
+
+  // Pending Approvals & Role Management (Admin)
+  const [pendingUsers, setPendingUsers] = useState([]);
+  const [pendingRoleMap, setPendingRoleMap] = useState({});
+  const [showApprovalsModal, setShowApprovalsModal] = useState(false);
+  const [roleUpdatingId, setRoleUpdatingId] = useState(null);
 
   // Conversation & Vault
   const [viewTab, setViewTab] = useState('chat'); // 'chat' | 'docs' | 'links' | 'pinned'
@@ -61,7 +68,6 @@ export default function App() {
 
   // WebRTC Audio / Video Call & Screen Share State
   const [callState, setCallState] = useState(null);
-  // callState shape: { status: 'outgoing'|'incoming'|'connected', peerId, peerName, callType: 'audio'|'video', offer?, channelId }
   const [micMuted, setMicMuted] = useState(false);
   const [camOff, setCamOff] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
@@ -110,12 +116,65 @@ export default function App() {
   activeChannelRef.current = activeChannel;
   callStateRef.current = callState;
   const isAdmin = user?.role === 'admin' || user?.role === 'superadmin';
+  const isPendingApproval = user && user.status === 'pending';
 
   useEffect(() => {
     if ('Notification' in window && Notification.permission === 'default') {
       Notification.requestPermission();
     }
   }, []);
+
+  // Fetch Google Client ID from backend config when on Login page
+  useEffect(() => {
+    if (token && user) return;
+    const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
+    fetch(`${cleanUrl}/api/auth/config`)
+      .then((r) => r.json())
+      .then((cfg) => {
+        if (cfg.googleClientId) setGoogleClientId(cfg.googleClientId);
+      })
+      .catch(() => { });
+  }, [token, user, serverUrl]);
+
+  // Render Google Identity Services Button
+  useEffect(() => {
+    if (token || user || googleSetup || !googleClientId) return;
+
+    let cancelled = false;
+    function initGsi() {
+      if (cancelled || !window.google?.accounts?.id || !googleBtnRef.current) return;
+      window.google.accounts.id.initialize({
+        client_id: googleClientId,
+        callback: handleGoogleCredentialResponse
+      });
+      googleBtnRef.current.innerHTML = '';
+      window.google.accounts.id.renderButton(googleBtnRef.current, {
+        theme: 'filled_black',
+        size: 'large',
+        shape: 'pill',
+        text: 'continue_with',
+        width: 340
+      });
+    }
+
+    if (window.google?.accounts?.id) {
+      initGsi();
+    } else {
+      const timer = setInterval(() => {
+        if (window.google?.accounts?.id) {
+          clearInterval(timer);
+          initGsi();
+        }
+      }, 250);
+      return () => {
+        cancelled = true;
+        clearInterval(timer);
+      };
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [token, user, googleSetup, googleClientId]);
 
   // Attach media streams to video/audio DOM elements whenever callState updates
   useEffect(() => {
@@ -134,10 +193,29 @@ export default function App() {
   useEffect(() => {
     if (!token || !user) return;
 
-    loadWorkspace();
+    if (user.status === 'approved') {
+      loadWorkspace();
+    }
 
     const socket = io(serverUrl, { auth: { token } });
     socketRef.current = socket;
+
+    socket.on('account_status_changed', ({ status }) => {
+      if (status === 'approved') {
+        refreshUserStatus();
+      } else if (status === 'rejected') {
+        alert('Aapki join request Admin ne reject kar di hai.');
+        handleLogout();
+      }
+    });
+
+    socket.on('role_changed', () => {
+      refreshUserStatus();
+    });
+
+    socket.on('pending_users_updated', () => {
+      if (isAdmin) refreshPendingUsers();
+    });
 
     socket.on('online_users', (ids) => setOnlineIds(ids));
 
@@ -146,7 +224,10 @@ export default function App() {
     });
 
     socket.on('dm_ready', () => refreshChannels());
-    socket.on('staff_updated', () => refreshStaff());
+    socket.on('staff_updated', () => {
+      refreshStaff();
+      refreshChannels();
+    });
 
     socket.on('new_message', (msg) => {
       const openId = activeChannelRef.current?.id;
@@ -258,11 +339,11 @@ export default function App() {
       cleanupCall();
       socket.disconnect();
     };
-  }, [token, serverUrl]);
+  }, [token, user?.status, user?.role, serverUrl]);
 
   // Fetch Messages when Active Chat Changes
   useEffect(() => {
-    if (!activeChannel || !token) return;
+    if (!activeChannel || !token || user?.status !== 'approved') return;
     setUnreadMap((prev) => {
       const next = { ...prev };
       delete next[activeChannel.id];
@@ -282,6 +363,75 @@ export default function App() {
   useEffect(() => {
     if (viewTab === 'chat') bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, viewTab]);
+
+  async function refreshUserStatus() {
+    try {
+      const res = await fetch(`${serverUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok && data.user) {
+        if (data.user.status === 'rejected') {
+          alert('Aapki join request Admin ne reject kar di hai.');
+          handleLogout();
+          return;
+        }
+        localStorage.setItem('oh_token', data.token);
+        localStorage.setItem('oh_user', JSON.stringify(data.user));
+        setToken(data.token);
+        setUser(data.user);
+      }
+    } catch { }
+  }
+
+  async function refreshPendingUsers() {
+    try {
+      const res = await fetch(`${serverUrl}/api/admin/pending-users`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (Array.isArray(data)) setPendingUsers(data);
+    } catch { }
+  }
+
+  async function handlePendingDecision(pendingId, action) {
+    try {
+      const chosenRole = pendingRoleMap[pendingId] || 'member';
+      const res = await fetch(`${serverUrl}/api/admin/pending-users/${pendingId}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action, role: chosenRole })
+      });
+      if (res.ok) {
+        refreshPendingUsers();
+        if (action === 'approve') refreshStaff();
+      }
+    } catch { }
+  }
+
+  async function handleChangeMemberRole(memberId, newRole) {
+    setRoleUpdatingId(memberId);
+    try {
+      const res = await fetch(`${serverUrl}/api/admin/users/${memberId}/role`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ role: newRole })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Role update nahi ho saka');
+      } else {
+        setStaff((prev) => prev.map((m) => (Number(m.id) === Number(memberId) ? { ...m, role: data.role } : m)));
+        if (activeChannel && Number(activeChannel.is_dm) === 1 && Number(activeChannel.other_user_id) === Number(memberId)) {
+          setActiveChannel((prev) => (prev ? { ...prev, other_user_role: data.role } : null));
+        }
+      }
+    } catch {
+      alert('Role update error');
+    } finally {
+      setRoleUpdatingId(null);
+    }
+  }
 
   async function refreshChannels() {
     try {
@@ -305,7 +455,9 @@ export default function App() {
   }
 
   async function loadWorkspace() {
-    await Promise.all([refreshChannels(), refreshStaff()]);
+    const tasks = [refreshChannels(), refreshStaff()];
+    if (isAdmin) tasks.push(refreshPendingUsers());
+    await Promise.all(tasks);
   }
 
   async function loadVault(channelId) {
@@ -316,6 +468,17 @@ export default function App() {
       const data = await res.json();
       if (data.files) setVault(data);
     } catch { }
+  }
+
+  function checkMediaSupport() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      alert(
+        'Browser security ki wajah se Calls aur Voice Notes sirf HTTPS ya localhost par chalte hain.\n\n' +
+        'Local IP par chalane ke liye HTTPS (https://) use karein ya Chrome mein chrome://flags/#unsafely-treat-insecure-origin-as-secure enable karein.'
+      );
+      return false;
+    }
+    return true;
   }
 
   // --- WEBRTC CALL FUNCTIONS ---
@@ -362,6 +525,8 @@ export default function App() {
     if (!activeChannel || !Number(activeChannel.is_dm)) {
       return alert('Direct 1-on-1 chat open kar ke Audio ya Video Call button dabayein.');
     }
+    if (!checkMediaSupport()) return;
+
     const peerId = activeChannel.other_user_id;
     const peerName = activeChannel.display_name;
 
@@ -397,13 +562,22 @@ export default function App() {
         channelId: activeChannel.id
       });
     } catch (err) {
-      alert('Microphone ya Camera access allow karein taake call chal sake.');
+      alert(
+        err?.name === 'NotAllowedError'
+          ? 'Browser settings mein Microphone/Camera permission Allow karein.'
+          : `Call start nahi ho saki: ${err?.message || 'Mic/Camera access error'}`
+      );
       cleanupCall();
     }
   }
 
   async function acceptIncomingCall() {
     if (!callState || callState.status !== 'incoming') return;
+    if (!checkMediaSupport()) {
+      rejectIncomingCall();
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
@@ -432,8 +606,8 @@ export default function App() {
 
       setCallState((prev) => ({ ...prev, status: 'connected' }));
       startCallTimer();
-    } catch {
-      alert('Mic/Camera access error');
+    } catch (err) {
+      alert(`Mic/Camera access error: ${err?.message || 'Permission denied'}`);
       rejectIncomingCall();
     }
   }
@@ -495,6 +669,9 @@ export default function App() {
 
   async function toggleScreenShare() {
     if (!pcRef.current || !localStreamRef.current) return;
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      return alert('Screen sharing is mobile browser par supported nahi hai.');
+    }
     try {
       if (!screenSharing) {
         const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
@@ -522,6 +699,8 @@ export default function App() {
   // --- VOICE NOTE RECORDING ---
   async function startVoiceRecording() {
     if (!activeChannel) return;
+    if (!checkMediaSupport()) return;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const recorder = new MediaRecorder(stream);
@@ -545,8 +724,12 @@ export default function App() {
       setRecordSeconds(0);
       socketRef.current?.emit('activity', { channel_id: activeChannel.id, type: 'recording' });
       recordTimerRef.current = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
-    } catch {
-      alert('Microphone permission allow karein voice note bhejne ke liye.');
+    } catch (err) {
+      alert(
+        err?.name === 'NotAllowedError'
+          ? 'Browser settings mein Microphone permission Allow karein.'
+          : 'Microphone access nahi mil saka (HTTPS check karein).'
+      );
     }
   }
 
@@ -559,7 +742,75 @@ export default function App() {
     }
   }
 
-  // --- AUTH & CHAT HANDLERS ---
+  // --- GOOGLE SIGN-IN & FIRST-TIME NAME SETUP HANDLERS ---
+  async function handleGoogleCredentialResponse(response) {
+    setAuthError('');
+    setAuthLoading(true);
+    const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
+    localStorage.setItem('oh_server_url', cleanUrl);
+    setServerUrl(cleanUrl);
+
+    try {
+      const res = await fetch(`${cleanUrl}/api/auth/google`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credential: response.credential })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.error || 'Google sign-in failed');
+      } else if (data.needsSetup) {
+        setGoogleSetup(data);
+        setSetupName(data.suggestedName || '');
+        setSetupDept('General');
+      } else {
+        localStorage.setItem('oh_token', data.token);
+        localStorage.setItem('oh_user', JSON.stringify(data.user));
+        setToken(data.token);
+        setUser(data.user);
+      }
+    } catch {
+      setAuthError(`Server (${cleanUrl}) se connection nahi ho saka.`);
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleCompleteGoogleSignup(e) {
+    e.preventDefault();
+    if (!googleSetup) return;
+    setAuthError('');
+    setAuthLoading(true);
+    const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
+
+    try {
+      const res = await fetch(`${cleanUrl}/api/auth/google/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          setupToken: googleSetup.setupToken,
+          name: setupName.trim(),
+          department: setupDept.trim() || 'General'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.error || 'Signup complete nahi ho saka');
+      } else {
+        setGoogleSetup(null);
+        localStorage.setItem('oh_token', data.token);
+        localStorage.setItem('oh_user', JSON.stringify(data.user));
+        setToken(data.token);
+        setUser(data.user);
+      }
+    } catch {
+      setAuthError('Server se connection error');
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  // --- EMAIL/PASSWORD AUTH & CHAT HANDLERS ---
   async function handleLogin(e) {
     e.preventDefault();
     setAuthError('');
@@ -596,6 +847,7 @@ export default function App() {
     setToken('');
     setUser(null);
     setActiveChannel(null);
+    setGoogleSetup(null);
   }
 
   async function openDirectChat(memberId) {
@@ -744,7 +996,85 @@ export default function App() {
     );
   }
 
-  // ==================== LOGIN SCREEN ====================
+  function renderRoleBadge(role) {
+    if (role === 'superadmin') {
+      return (
+        <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 7px', borderRadius: 999, background: 'rgba(168, 85, 247, 0.2)', color: '#c084fc' }}>
+          SUPERADMIN
+        </span>
+      );
+    }
+    if (role === 'admin') {
+      return (
+        <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 7px', borderRadius: 999, background: 'rgba(0, 168, 132, 0.2)', color: '#00a884' }}>
+          ADMIN
+        </span>
+      );
+    }
+    return null;
+  }
+
+  // ==================== SCREEN 1: FIRST-TIME GOOGLE SIGNUP (SET YOUR NAME) ====================
+  if (!token && googleSetup) {
+    return (
+      <div className="wa-login-bg">
+        <form className="wa-login-card" onSubmit={handleCompleteGoogleSignup}>
+          <div className="wa-pill">FIRST-TIME GOOGLE SIGNUP</div>
+          <h2 style={{ fontSize: 22, marginBottom: 6 }}>Complete Your Profile</h2>
+          <p style={{ color: '#8696a0', fontSize: 13, marginBottom: 14 }}>
+            Google account <b>{googleSetup.email}</b> verify ho gaya hai. Apna Display Name set karein jo office communities mein dikhega:
+          </p>
+
+          {authError && (
+            <div style={{ background: '#7f1d1d', color: '#fecaca', padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 12 }}>
+              {authError}
+            </div>
+          )}
+
+          <label className="field-label">Your Display Name *</label>
+          <input
+            className="wa-input"
+            type="text"
+            required
+            placeholder="Apna naam likhein..."
+            value={setupName}
+            onChange={(e) => setSetupName(e.target.value)}
+          />
+
+          <label className="field-label">Department / Team</label>
+          <input
+            className="wa-input"
+            type="text"
+            placeholder="e.g. Development, Sales, HR, Operations"
+            value={setupDept}
+            onChange={(e) => setSetupDept(e.target.value)}
+          />
+
+          <div style={{ background: '#182229', border: '1px solid #2a3942', padding: 10, borderRadius: 10, fontSize: 12, color: '#8696a0', marginTop: 14 }}>
+            ℹ️ Signup ke baad aapki request <b>Admin Approval</b> ke liye jayegi. Jab tak Admin approve nahi karta, aap communities mein add nahi honge.
+          </div>
+
+          <button type="submit" disabled={authLoading} className="btn btn-wa" style={{ width: '100%', marginTop: 16, padding: 12 }}>
+            {authLoading ? 'Creating Account...' : 'Create Account & Request Approval'}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-dark"
+            style={{ width: '100%', marginTop: 10 }}
+            onClick={() => {
+              setGoogleSetup(null);
+              setAuthError('');
+            }}
+          >
+            Back to Sign In
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  // ==================== SCREEN 2: LOGIN SCREEN (EMAIL + CONTINUE WITH GOOGLE) ====================
   if (!token || !user) {
     return (
       <div className="wa-login-bg">
@@ -758,6 +1088,21 @@ export default function App() {
           {authError && (
             <div style={{ background: '#7f1d1d', color: '#fecaca', padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 12 }}>
               {authError}
+            </div>
+          )}
+
+          {googleClientId ? (
+            <div style={{ marginBottom: 14 }}>
+              <div ref={googleBtnRef} style={{ display: 'flex', justifyContent: 'center', minHeight: 42 }} />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, margin: '14px 0 4px', color: '#8696a0', fontSize: 12 }}>
+                <div style={{ flex: 1, height: 1, background: '#2a3942' }} />
+                <span>OR SIGN IN WITH EMAIL</span>
+                <div style={{ flex: 1, height: 1, background: '#2a3942' }} />
+              </div>
+            </div>
+          ) : (
+            <div style={{ background: '#182229', border: '1px dashed #2a3942', padding: 9, borderRadius: 8, fontSize: 11, color: '#8696a0', marginBottom: 12 }}>
+              Google Sign-In ke liye backend <code>.env</code> mein <code>GOOGLE_CLIENT_ID</code> set karein.
             </div>
           )}
 
@@ -821,13 +1166,44 @@ export default function App() {
     );
   }
 
-  // ==================== MAIN WHATSAPP APP ====================
+  // ==================== SCREEN 3: WAITING FOR ADMIN APPROVAL (PENDING STATE) ====================
+  if (isPendingApproval) {
+    return (
+      <div className="wa-login-bg">
+        <div className="wa-login-card" style={{ textAlign: 'center' }}>
+          <div className="wa-pill" style={{ background: 'rgba(234, 179, 8, 0.16)', color: '#facc15' }}>
+            ⏳ PENDING ADMIN APPROVAL
+          </div>
+          <div className="avatar-circle" style={{ width: 68, height: 68, fontSize: 24, margin: '8px auto 14px' }}>
+            {initials(user.name)}
+          </div>
+          <h2 style={{ fontSize: 21, marginBottom: 6 }}>Salam, {user.name}!</h2>
+          <p style={{ color: '#8696a0', fontSize: 13, lineHeight: 1.5, marginBottom: 16 }}>
+            Aapka account (<b>{user.email}</b>) ban gaya hai aur <b>{user.workspace_name}</b> ke Admin ko approval request bhej di gayi hai.
+            <br />
+            <br />
+            Jab tak Admin approve nahi karta, aap kisi bhi community ya chat mein add nahi honge. Jaise hi Admin approve karega, yeh screen automatically khul jayegi.
+          </p>
+
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button type="button" className="btn btn-wa" style={{ flex: 1 }} onClick={refreshUserStatus}>
+              Refresh Status
+            </button>
+            <button type="button" className="btn btn-dark" onClick={handleLogout}>
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ==================== MAIN WHATSAPP APP (APPROVED MEMBERS & ADMINS) ====================
   const activeIsDm = activeChannel && Number(activeChannel.is_dm) === 1;
   const activePeerOnline = activeIsDm && onlineIds.includes(Number(activeChannel.other_user_id));
 
   return (
     <div className="wa-app">
-      {/* Hidden audio element for Voice Calls */}
       <audio ref={remoteAudioRef} autoPlay />
 
       {/* LEFT SIDEBAR */}
@@ -846,17 +1222,30 @@ export default function App() {
           </div>
           <div className="wa-side-actions">
             {isAdmin && (
-              <button
-                className="icon-pill"
-                title="Add Staff by Email"
-                onClick={() => {
-                  setInviteResult(null);
-                  setModalError('');
-                  setShowAddStaff(true);
-                }}
-              >
-                + User
-              </button>
+              <>
+                <button
+                  className="icon-pill"
+                  style={pendingUsers.length ? { background: 'rgba(234, 179, 8, 0.22)', color: '#facc15' } : undefined}
+                  title="Pending Google Join Requests"
+                  onClick={() => {
+                    refreshPendingUsers();
+                    setShowApprovalsModal(true);
+                  }}
+                >
+                  Requests {pendingUsers.length > 0 ? `(${pendingUsers.length})` : ''}
+                </button>
+                <button
+                  className="icon-pill"
+                  title="Add Staff by Email"
+                  onClick={() => {
+                    setInviteResult(null);
+                    setModalError('');
+                    setShowAddStaff(true);
+                  }}
+                >
+                  + User
+                </button>
+              </>
             )}
             <button className="icon-pill" title="New Group" onClick={() => setShowNewGroup(true)}>
               + Group
@@ -950,6 +1339,9 @@ export default function App() {
               .filter((m) => m.name.toLowerCase().includes(sideFilter.toLowerCase()) || m.email.toLowerCase().includes(sideFilter.toLowerCase()))
               .map((member) => {
                 const online = onlineIds.includes(Number(member.id));
+                const isSelf = Number(member.id) === Number(user.id);
+                const canChangeRole = isAdmin && !isSelf && member.role !== 'superadmin';
+
                 return (
                   <div key={member.id} className="wa-chat-row" onClick={() => openDirectChat(member.id)}>
                     <div className="avatar-circle">
@@ -957,13 +1349,41 @@ export default function App() {
                       {online && <span className="online-ring" />}
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, fontSize: 15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {member.name} {Number(member.id) === Number(user.id) ? '(You)' : ''}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span style={{ fontWeight: 600, fontSize: 15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {member.name} {isSelf ? '(You)' : ''}
+                        </span>
+                        {renderRoleBadge(member.role)}
                       </div>
-                      <div style={{ fontSize: 12, color: '#8696a0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      <div style={{ fontSize: 12, color: '#8696a0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
                         {member.department} • {online ? 'Online' : member.email}
                       </div>
                     </div>
+
+                    {/* Admin Role Selector Dropdown in Office Contacts */}
+                    {canChangeRole && (
+                      <div onClick={(e) => e.stopPropagation()} style={{ flexShrink: 0 }}>
+                        <select
+                          aria-label={`Role for ${member.name}`}
+                          disabled={roleUpdatingId === member.id}
+                          value={member.role}
+                          onChange={(e) => handleChangeMemberRole(member.id, e.target.value)}
+                          style={{
+                            background: '#202c33',
+                            color: member.role === 'admin' ? '#00a884' : '#e9edef',
+                            border: '1px solid #2a3942',
+                            borderRadius: 8,
+                            padding: '5px 8px',
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <option value="member">Member</option>
+                          <option value="admin">Admin</option>
+                        </select>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -981,7 +1401,6 @@ export default function App() {
           </div>
         ) : (
           <>
-            {/* WHATSAPP TOP HEADER WITH CALL BUTTONS & DOCS/LINKS VAULT */}
             <header className="wa-topbar">
               <div className="wa-peer-info">
                 <button className="icon-pill mobile-back-btn" onClick={() => setActiveChannel(null)}>
@@ -992,8 +1411,11 @@ export default function App() {
                   {activePeerOnline && <span className="online-ring" />}
                 </div>
                 <div className="wa-peer-text">
-                  <div className="wa-peer-title">
-                    {activeIsDm ? activeChannel.display_name : activeChannel.name}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div className="wa-peer-title">
+                      {activeIsDm ? activeChannel.display_name : activeChannel.name}
+                    </div>
+                    {activeIsDm && renderRoleBadge(activeChannel.other_user_role)}
                   </div>
                   <div className="wa-peer-sub" style={{ color: activityLabel ? '#00a884' : '#8696a0' }}>
                     {activityLabel
@@ -1008,7 +1430,32 @@ export default function App() {
               </div>
 
               <div className="wa-action-icons">
-                {/* 1-on-1 Audio & Video Call Buttons */}
+                {/* Admin Quick Role Switcher in Direct Chat Topbar */}
+                {isAdmin &&
+                  activeIsDm &&
+                  Number(activeChannel.other_user_id) !== Number(user.id) &&
+                  activeChannel.other_user_role !== 'superadmin' && (
+                    <select
+                      title="Change User Role"
+                      disabled={roleUpdatingId === activeChannel.other_user_id}
+                      value={activeChannel.other_user_role || 'member'}
+                      onChange={(e) => handleChangeMemberRole(activeChannel.other_user_id, e.target.value)}
+                      style={{
+                        background: '#2a3942',
+                        color: activeChannel.other_user_role === 'admin' ? '#00a884' : '#e9edef',
+                        border: '1px solid #374853',
+                        borderRadius: 999,
+                        padding: '6px 10px',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <option value="member">Role: Member</option>
+                      <option value="admin">Role: Admin</option>
+                    </select>
+                  )}
+
                 {activeIsDm && (
                   <>
                     <button className="icon-pill call-btn" onClick={() => startCall('audio')} title="Voice Call">
@@ -1020,7 +1467,6 @@ export default function App() {
                   </>
                 )}
 
-                {/* Chat / Docs / Links / Pinned Switcher */}
                 {[
                   { id: 'chat', label: 'Chat' },
                   { id: 'docs', label: 'Docs' },
@@ -1038,7 +1484,6 @@ export default function App() {
               </div>
             </header>
 
-            {/* VIEW 1: WHATSAPP MESSAGES */}
             {viewTab === 'chat' && (
               <>
                 <div className="wa-messages">
@@ -1069,30 +1514,20 @@ export default function App() {
                           </div>
                         )}
 
-                        {/* Voice Note Audio Player */}
                         {m.msg_type === 'voice' && m.file_url && (
                           <div style={{ margin: '4px 0' }}>
                             <audio controls src={fullUrl(m.file_url)} className="wa-voice-audio" />
                           </div>
                         )}
 
-                        {/* Image / Video / Document Attachment */}
                         {m.file_url && m.msg_type !== 'voice' && (
                           <div style={{ marginBottom: 6 }}>
                             {m.file_type?.startsWith('image/') ? (
                               <a href={fullUrl(m.file_url)} target="_blank" rel="noreferrer">
-                                <img
-                                  src={fullUrl(m.file_url)}
-                                  alt={m.file_name}
-                                  className="wa-media-img"
-                                />
+                                <img src={fullUrl(m.file_url)} alt={m.file_name} className="wa-media-img" />
                               </a>
                             ) : m.file_type?.startsWith('video/') ? (
-                              <video
-                                controls
-                                src={fullUrl(m.file_url)}
-                                className="wa-media-video"
-                              />
+                              <video controls src={fullUrl(m.file_url)} className="wa-media-video" />
                             ) : (
                               <a
                                 href={fullUrl(m.file_url)}
@@ -1167,7 +1602,6 @@ export default function App() {
                   <div ref={bottomRef} />
                 </div>
 
-                {/* Reply Quote Bar */}
                 {replyTo && (
                   <div className="wa-reply-banner">
                     <div style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -1183,7 +1617,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* WhatsApp Bottom Composer (Attach + Input + Mic / Send) */}
                 <form className="wa-composer" onSubmit={handleSendText}>
                   <input
                     type="file"
@@ -1245,7 +1678,6 @@ export default function App() {
               </>
             )}
 
-            {/* VIEW 2: SHARED DOCS VAULT */}
             {viewTab === 'docs' && (
               <div className="vault-area">
                 <h3 style={{ marginBottom: 14 }}>Shared Documents ({vault.files.length})</h3>
@@ -1266,7 +1698,6 @@ export default function App() {
               </div>
             )}
 
-            {/* VIEW 3: SHARED LINKS VAULT */}
             {viewTab === 'links' && (
               <div className="vault-area">
                 <h3 style={{ marginBottom: 14 }}>Shared Links ({vault.links.length})</h3>
@@ -1289,7 +1720,6 @@ export default function App() {
               </div>
             )}
 
-            {/* VIEW 4: STARRED / PINNED MESSAGES */}
             {viewTab === 'pinned' && (
               <div className="vault-area">
                 <h3 style={{ marginBottom: 14 }}>Starred Important Messages ({vault.pinned.length})</h3>
@@ -1308,7 +1738,7 @@ export default function App() {
         )}
       </main>
 
-      {/* ==================== WHATSAPP AUDIO / VIDEO CALL OVERLAY ==================== */}
+      {/* ==================== CALL OVERLAY ==================== */}
       {callState && (
         <div className="call-overlay">
           <div style={{ textAlign: 'center' }}>
@@ -1368,6 +1798,84 @@ export default function App() {
         </div>
       )}
 
+      {/* ==================== MODAL: ADMIN PENDING APPROVALS ==================== */}
+      {showApprovalsModal && (
+        <div className="modal-mask">
+          <div className="modal-panel" style={{ maxWidth: 480 }}>
+            <h3 style={{ marginBottom: 6 }}>Pending Join Requests ({pendingUsers.length})</h3>
+            <p style={{ fontSize: 12, color: '#8696a0', marginBottom: 14 }}>
+              Approve karne se pehle aap member ka role (Member ya Admin) bhi select kar sakte hain.
+            </p>
+
+            {pendingUsers.length === 0 ? (
+              <div style={{ padding: 16, background: '#202c33', borderRadius: 10, fontSize: 13, color: '#8696a0', textAlign: 'center' }}>
+                Koi pending request nahi hai.
+              </div>
+            ) : (
+              pendingUsers.map((p) => (
+                <div
+                  key={p.id}
+                  style={{
+                    background: '#202c33',
+                    border: '1px solid #2a3942',
+                    borderRadius: 12,
+                    padding: 12,
+                    marginBottom: 10
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+                    <div className="avatar-circle">{initials(p.name)}</div>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontWeight: 700, fontSize: 14 }}>{p.name}</div>
+                      <div style={{ fontSize: 12, color: '#8696a0', wordBreak: 'break-all' }}>{p.email}</div>
+                      <div style={{ fontSize: 11, color: '#00a884', marginTop: 2 }}>Department: {p.department}</div>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <select
+                      value={pendingRoleMap[p.id] || 'member'}
+                      onChange={(e) => setPendingRoleMap((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                      style={{
+                        background: '#111b21',
+                        color: '#e9edef',
+                        border: '1px solid #2a3942',
+                        borderRadius: 8,
+                        padding: '8px 10px',
+                        fontSize: 12,
+                        fontWeight: 600
+                      }}
+                    >
+                      <option value="member">Role: Member</option>
+                      <option value="admin">Role: Admin</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-wa"
+                      style={{ flex: 1, padding: '8px 12px', fontSize: 13 }}
+                      onClick={() => handlePendingDecision(p.id, 'approve')}
+                    >
+                      ✓ Approve
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      style={{ padding: '8px 12px', fontSize: 13 }}
+                      onClick={() => handlePendingDecision(p.id, 'reject')}
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+
+            <button type="button" className="btn btn-dark" style={{ width: '100%', marginTop: 12 }} onClick={() => setShowApprovalsModal(false)}>
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ==================== MODAL: ADD STAFF BY EMAIL ==================== */}
       {showAddStaff && (
         <div className="modal-mask">
@@ -1384,10 +1892,7 @@ export default function App() {
                   style={{ marginTop: 8, padding: '5px 10px', fontSize: 11 }}
                   onClick={() =>
                     navigator.clipboard.writeText(
-                      `OfficeHub Login
-App: ${window.location.origin}
-Email: ${inviteResult.email}
-Password: ${inviteResult.tempPassword}`
+                      `OfficeHub Login\nApp: ${window.location.origin}\nEmail: ${inviteResult.email}\nPassword: ${inviteResult.tempPassword}`
                     )
                   }
                 >
