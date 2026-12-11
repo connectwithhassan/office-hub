@@ -156,7 +156,7 @@ export default function App() {
           fetch(`${serverUrl}/api/channels/${msg.channel_id}/read`, {
             method: 'POST',
             headers: { Authorization: `Bearer ${token}` }
-          }).catch(() => {});
+          }).catch(() => { });
         }
       } else {
         setUnreadMap((prev) => ({ ...prev, [msg.channel_id]: (prev[msg.channel_id] || 0) + 1 }));
@@ -237,7 +237,7 @@ export default function App() {
         } else {
           pendingCandidatesRef.current.push(candidate);
         }
-      } catch {}
+      } catch { }
     });
 
     socket.on('call:rejected', ({ reason }) => {
@@ -274,7 +274,7 @@ export default function App() {
     })
       .then((r) => r.json())
       .then((rows) => Array.isArray(rows) && setMessages(rows))
-      .catch(() => {});
+      .catch(() => { });
 
     if (viewTab !== 'chat') loadVault(activeChannel.id);
   }, [activeChannel, viewTab]);
@@ -293,7 +293,7 @@ export default function App() {
           setActiveChannel(data[0]);
         }
       }
-    } catch {}
+    } catch { }
   }
 
   async function refreshStaff() {
@@ -301,7 +301,7 @@ export default function App() {
       const res = await fetch(`${serverUrl}/api/users`, { headers: { Authorization: `Bearer ${token}` } });
       const data = await res.json();
       if (Array.isArray(data)) setStaff(data);
-    } catch {}
+    } catch { }
   }
 
   async function loadWorkspace() {
@@ -315,7 +315,7 @@ export default function App() {
       });
       const data = await res.json();
       if (data.files) setVault(data);
-    } catch {}
+    } catch { }
   }
 
   // --- WEBRTC CALL FUNCTIONS ---
@@ -327,7 +327,7 @@ export default function App() {
       });
       const cfg = await cfgRes.json();
       if (cfg.iceServers) iceServers = cfg.iceServers;
-    } catch {}
+    } catch { }
 
     const pc = new RTCPeerConnection({ iceServers });
     const remoteStream = new MediaStream();
@@ -516,7 +516,7 @@ export default function App() {
         if (localVideoRef.current) localVideoRef.current.srcObject = localStreamRef.current;
         setScreenSharing(false);
       }
-    } catch {}
+    } catch { }
   }
 
   // --- VOICE NOTE RECORDING ---
@@ -833,14 +833,18 @@ export default function App() {
       {/* LEFT SIDEBAR */}
       <aside className={`wa-sidebar ${activeChannel ? 'hidden-mobile' : ''}`}>
         <div className="wa-side-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div className="wa-side-brand">
             <div className="avatar-circle">{initials(user.name)}</div>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>{user.workspace_name}</div>
-              <div style={{ fontSize: 11, color: '#8696a0' }}>{user.name}</div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: 15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {user.workspace_name}
+              </div>
+              <div style={{ fontSize: 11, color: '#8696a0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {user.name}
+              </div>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div className="wa-side-actions">
             {isAdmin && (
               <button
                 className="icon-pill"
@@ -866,7 +870,7 @@ export default function App() {
         <div className="wa-search-bar">
           <input
             className="wa-input"
-            style={{ padding: '8px 12px', fontSize: 13 }}
+            style={{ padding: '8px 12px' }}
             placeholder="Search chats or office contacts..."
             value={sideFilter}
             onChange={(e) => setSideFilter(e.target.value)}
@@ -914,24 +918,24 @@ export default function App() {
                       {peerOnline && <span className="online-ring" />}
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                         <strong style={{ fontSize: 15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {title}
                         </strong>
                         {ch.last_message && (
-                          <span style={{ fontSize: 11, color: unread ? '#00a884' : '#8696a0' }}>
+                          <span style={{ fontSize: 11, color: unread ? '#00a884' : '#8696a0', flexShrink: 0 }}>
                             {new Date(ch.last_message.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
                         )}
                       </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 3 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 3, gap: 6 }}>
                         <span style={{ fontSize: 13, color: '#8696a0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {ch.last_message
                             ? ch.last_message.msg_type === 'voice'
                               ? '🎤 Voice message'
                               : ch.last_message.file_name
-                              ? `📎 ${ch.last_message.file_name}`
-                              : ch.last_message.content
+                                ? `📎 ${ch.last_message.file_name}`
+                                : ch.last_message.content
                             : ch.description || 'Tap to start messaging'}
                         </span>
                         {unread > 0 && <span className="wa-unread-badge">{unread}</span>}
@@ -953,10 +957,10 @@ export default function App() {
                       {online && <span className="online-ring" />}
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, fontSize: 15 }}>
+                      <div style={{ fontWeight: 600, fontSize: 15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         {member.name} {Number(member.id) === Number(user.id) ? '(You)' : ''}
                       </div>
-                      <div style={{ fontSize: 12, color: '#8696a0' }}>
+                      <div style={{ fontSize: 12, color: '#8696a0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         {member.department} • {online ? 'Online' : member.email}
                       </div>
                     </div>
@@ -979,7 +983,7 @@ export default function App() {
           <>
             {/* WHATSAPP TOP HEADER WITH CALL BUTTONS & DOCS/LINKS VAULT */}
             <header className="wa-topbar">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div className="wa-peer-info">
                 <button className="icon-pill mobile-back-btn" onClick={() => setActiveChannel(null)}>
                   ←
                 </button>
@@ -987,18 +991,18 @@ export default function App() {
                   {initials(activeIsDm ? activeChannel.display_name : activeChannel.name)}
                   {activePeerOnline && <span className="online-ring" />}
                 </div>
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 15 }}>
+                <div className="wa-peer-text">
+                  <div className="wa-peer-title">
                     {activeIsDm ? activeChannel.display_name : activeChannel.name}
                   </div>
-                  <div style={{ fontSize: 12, color: activityLabel ? '#00a884' : '#8696a0' }}>
+                  <div className="wa-peer-sub" style={{ color: activityLabel ? '#00a884' : '#8696a0' }}>
                     {activityLabel
                       ? activityLabel
                       : activeIsDm
-                      ? activePeerOnline
-                        ? 'Online'
-                        : activeChannel.other_user_dept || 'Offline'
-                      : `${staff.length} office members`}
+                        ? activePeerOnline
+                          ? 'Online'
+                          : activeChannel.other_user_dept || 'Offline'
+                        : `${staff.length} office members`}
                   </div>
                 </div>
               </div>
@@ -1068,7 +1072,7 @@ export default function App() {
                         {/* Voice Note Audio Player */}
                         {m.msg_type === 'voice' && m.file_url && (
                           <div style={{ margin: '4px 0' }}>
-                            <audio controls src={fullUrl(m.file_url)} style={{ height: 36, maxWidth: 260 }} />
+                            <audio controls src={fullUrl(m.file_url)} className="wa-voice-audio" />
                           </div>
                         )}
 
@@ -1080,14 +1084,14 @@ export default function App() {
                                 <img
                                   src={fullUrl(m.file_url)}
                                   alt={m.file_name}
-                                  style={{ maxWidth: 270, maxHeight: 220, borderRadius: 8, display: 'block' }}
+                                  className="wa-media-img"
                                 />
                               </a>
                             ) : m.file_type?.startsWith('video/') ? (
                               <video
                                 controls
                                 src={fullUrl(m.file_url)}
-                                style={{ maxWidth: 280, maxHeight: 220, borderRadius: 8, display: 'block' }}
+                                className="wa-media-video"
                               />
                             ) : (
                               <a
@@ -1166,13 +1170,13 @@ export default function App() {
                 {/* Reply Quote Bar */}
                 {replyTo && (
                   <div className="wa-reply-banner">
-                    <div>
+                    <div style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       <span style={{ color: '#00a884', fontWeight: 700 }}>Replying to {replyTo.sender_name}: </span>
                       <span style={{ color: '#8696a0' }}>{replyTo.content || replyTo.file_name || 'Voice note'}</span>
                     </div>
                     <button
                       onClick={() => setReplyTo(null)}
-                      style={{ background: 'none', border: 'none', color: '#8696a0', cursor: 'pointer', fontSize: 16 }}
+                      style={{ background: 'none', border: 'none', color: '#8696a0', cursor: 'pointer', fontSize: 16, flexShrink: 0 }}
                     >
                       ✕
                     </button>
@@ -1202,13 +1206,15 @@ export default function App() {
                   </button>
 
                   {isRecording ? (
-                    <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#2a3942', padding: '10px 14px', borderRadius: 12 }}>
-                      <span style={{ color: '#ff5c7c', fontWeight: 700 }}>● Recording Voice Note... {formatSeconds(recordSeconds)}</span>
-                      <div style={{ display: 'flex', gap: 8 }}>
-                        <button type="button" className="btn btn-dark" style={{ padding: '5px 10px', fontSize: 12 }} onClick={() => stopVoiceRecording(true)}>
+                    <div className="wa-recording-bar">
+                      <span style={{ color: '#ff5c7c', fontWeight: 700, fontSize: 13 }}>
+                        ● Recording... {formatSeconds(recordSeconds)}
+                      </span>
+                      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                        <button type="button" className="btn btn-dark" style={{ padding: '6px 10px', fontSize: 12 }} onClick={() => stopVoiceRecording(true)}>
                           Cancel
                         </button>
-                        <button type="button" className="btn btn-wa" style={{ padding: '5px 12px', fontSize: 12 }} onClick={() => stopVoiceRecording(false)}>
+                        <button type="button" className="btn btn-wa" style={{ padding: '6px 12px', fontSize: 12 }} onClick={() => stopVoiceRecording(false)}>
                           Send Voice
                         </button>
                       </div>
@@ -1246,8 +1252,8 @@ export default function App() {
                 {vault.files.length === 0 && <p style={{ color: '#8696a0' }}>Abhi tak koi document share nahi hua.</p>}
                 {vault.files.map((f) => (
                   <div key={f.id} className="vault-item">
-                    <div>
-                      <div style={{ fontWeight: 600 }}>{f.file_name}</div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, wordBreak: 'break-word' }}>{f.file_name}</div>
                       <div style={{ fontSize: 12, color: '#8696a0', marginTop: 3 }}>
                         {f.sender_name} • {Math.max(1, Math.round((f.file_size || 0) / 1024))} KB • {new Date(f.created_at).toLocaleString()}
                       </div>
@@ -1290,9 +1296,9 @@ export default function App() {
                 {vault.pinned.length === 0 && <p style={{ color: '#8696a0' }}>Kisi bhi message par ☆ daba kar yahan save karein.</p>}
                 {vault.pinned.map((p) => (
                   <div key={p.id} className="vault-item">
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 12, color: '#00a884', fontWeight: 700 }}>{p.sender_name}</div>
-                      <div style={{ marginTop: 4 }}>{p.content || p.file_name}</div>
+                      <div style={{ marginTop: 4, wordBreak: 'break-word' }}>{p.content || p.file_name}</div>
                     </div>
                   </div>
                 ))}
@@ -1309,13 +1315,13 @@ export default function App() {
             <div className="wa-pill">
               {callState.callType === 'video' ? 'ENCRYPTED VIDEO CALL' : 'ENCRYPTED VOICE CALL'}
             </div>
-            <h2 style={{ fontSize: 24 }}>{callState.peerName}</h2>
+            <h2 style={{ fontSize: 22 }}>{callState.peerName}</h2>
             <p style={{ color: '#8696a0', marginTop: 4 }}>
               {callState.status === 'outgoing'
                 ? 'Ringing...'
                 : callState.status === 'incoming'
-                ? `Incoming ${callState.callType} call...`
-                : formatSeconds(callDuration)}
+                  ? `Incoming ${callState.callType} call...`
+                  : formatSeconds(callDuration)}
             </p>
           </div>
 
@@ -1378,7 +1384,10 @@ export default function App() {
                   style={{ marginTop: 8, padding: '5px 10px', fontSize: 11 }}
                   onClick={() =>
                     navigator.clipboard.writeText(
-                      `OfficeHub Login\nApp: ${window.location.origin}\nEmail: ${inviteResult.email}\nPassword: ${inviteResult.tempPassword}`
+                      `OfficeHub Login
+App: ${window.location.origin}
+Email: ${inviteResult.email}
+Password: ${inviteResult.tempPassword}`
                     )
                   }
                 >
@@ -1390,7 +1399,7 @@ export default function App() {
             <input className="wa-input" required value={staffForm.name} onChange={(e) => setStaffForm({ ...staffForm, name: e.target.value })} />
             <label className="field-label">Email Address</label>
             <input className="wa-input" type="email" required value={staffForm.email} onChange={(e) => setStaffForm({ ...staffForm, email: e.target.value })} />
-            <div style={{ display: 'flex', gap: 10 }}>
+            <div className="modal-row-2">
               <div style={{ flex: 1 }}>
                 <label className="field-label">Department</label>
                 <input className="wa-input" value={staffForm.department} onChange={(e) => setStaffForm({ ...staffForm, department: e.target.value })} />
@@ -1434,7 +1443,7 @@ export default function App() {
       {/* ==================== MODAL: SAAS CLIENT WORKSPACES ==================== */}
       {showSaasModal && (
         <div className="modal-mask">
-          <div className="modal-panel" style={{ maxWidth: 500, maxHeight: '88vh', overflowY: 'auto' }}>
+          <div className="modal-panel" style={{ maxWidth: 500 }}>
             <h3 style={{ marginBottom: 6 }}>SaaS Client Workspaces</h3>
             <p style={{ fontSize: 12, color: '#8696a0', marginBottom: 12 }}>
               Doosri companies ko sell karne ke liye yahan se unka alag isolated OfficeHub bana kar dein.
